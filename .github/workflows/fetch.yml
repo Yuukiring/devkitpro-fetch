@@ -29,6 +29,13 @@ jobs:
       - name: 解压 MSYS2 到 C:\msys64
         shell: pwsh
         run: |
+          # GitHub hosted runner 的 C:\msys64 预装了一部分 MSYS2/MinGW 文件，
+          # 直接覆盖会撞 "Can't unlink already-existing object: Permission denied"。
+          # 先把它整体改名让开，再从 tar 解出全新的 msys64。
+          if (Test-Path "C:\msys64") {
+            Rename-Item -Path "C:\msys64" -NewName "msys64-runner-preinstalled"
+            Write-Host "renamed preinstalled C:\msys64 -> C:\msys64-runner-preinstalled"
+          }
           # 归档内顶层目录就是 msys64/，解到 C:\ 即得 C:\msys64，天然匹配 fstab 的根目录映射
           tar -xf "$env:RUNNER_TEMP\msys2.tar.xz" -C "C:\"
           if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
