@@ -1,0 +1,95 @@
+name: Fetch devkitPro Switch toolchain
+
+# 在 GitHub 服务器上从官方源拉取 Windows 版 devkitA64 + libnx，
+# 打包成 7z 分卷上传到本仓库 Releases。绕开国内 IP 被 Cloudflare 拦截的问题。
+# 触发方式：Actions 页面 -> 本工作流 -> Run workflow
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # 创建 Release、上传分卷包需要写权限
+
+jobs:
+  fetch-toolchain:
+    runs-on: windows-latest
+
+    steps:
+      - name: 下载 MSYS2 底座
+        shell: pwsh
+        run: |
+          $url = "https://github.com/msys2/MSYS2-installer/releases/download/2025-06-09/msys2-base-x86_64-20250609.sfx.exe"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\msys2.exe"
+          $size = (Get-Item "$env:RUNNER_TEMP\msys2.exe").Length
+          Write-Host "MSYS2 base downloaded: $size bytes"
+          if ($size -lt 50MB) { throw "MSYS2 download too small, abort" }
+
+      - name: 解压 MSYS2 到 devkitPro 目录
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\devkitPro\msys2" | Out-Null
+          7z x "$env:RUNNER_TEMP\msys2.exe" -o"C:\devkitPro\msys2" -y | Out-Null
+          if (-not (Test-Path "C:\devkitPro\msys2\usr\bin\bash.exe")) { throw "msys2 bash not found" }
+
+      - name: 配置 fstab 和 devkitPro 软件源
+        shell: pwsh
+        run: |
+          # /opt/devkitpro -> C:\devkitPro，devkitPro 工具链内部认这个路径
+          Add-Content -Path "C:\devkitPro\msys2\etc\fstab" -Value "C:/devkitPro  /opt/devkitpro  none  bind"
+
+          # 追加官方 dkp 源；签名验证关掉，避免全新环境 keyserver 不通卡住
+          $repo = @(
+            '',
+            '[dkp-libs]',
+            'SigLevel = Never',
+            'Server = https://pkg.devkitpro.org/packages',
+            '',
+            '[dkp-windows]',
+            'SigLevel = Never',
+            'Server = https://pkg.devkitpro.org/packages/windows/x86_64'
+          )
+          $repo | Add-Content -Path "C:\devkitPro\msys2\etc\pacman.conf"
+          Get-Content "C:\devkitPro\msys2\etc\pacman.conf" | Select-Object -Last 12
+
+      - name: 初始化 pacman 并安装 switch-dev
+        shell: pwsh
+        run: |
+          $bash = "C:\devkitPro\msys2\usr\bin\bash.exe"
+          # 第一次 -Syu 会升级 pacman 自身并可能要求关闭 shell，连跑两次即可
+          & $bash -lc "pacman-key --init; pacman-key --populate; pacman -Syu --noconfirm || true; pacman -Syu --noconfirm"
+          if ($LASTEXITCODE -ne 0) { throw "pacman -Syu failed" }
+          # switch-dev 是官方元包，含 devkitA64 + libnx + portlibs/switch
+          & $bash -lc "pacman -Sy; pacman -S --noconfirm switch-dev"
+          if ($LASTEXITCODE -ne 0) { throw "pacman switch-dev install failed" }
+
+      - name: 验证工具链就位
+        shell: pwsh
+        run: |
+          $gcc = "C:\devkitPro\devkitA64\bin\aarch64-none-elf-gcc.exe"
+          $nx  = "C:\devkitPro\libnx\include\switch\types.h"
+          if (-not (Test-Path $gcc)) { throw "aarch64-none-elf-gcc.exe missing" }
+          if (-not (Test-Path $nx))  { throw "libnx headers missing" }
+          & $gcc --version
+          Write-Host "Toolchain OK"
+
+      - name: 清理 pacman 缓存并打包
+        shell: pwsh
+        run: |
+          $bash = "C:\devkitPro\msys2\usr\bin\bash.exe"
+          & $bash -lc "pacman -Scc --noconfirm" | Out-Null
+          # 每卷 1800MB，低于 GitHub Release 单文件 2GB 上限
+          7z a -t7z -mx=5 -v1800m "$env:RUNNER_TEMP\devkitpro.7z" "C:\devkitPro\*" | Out-Null
+          Get-ChildItem "$env:RUNNER_TEMP\devkitpro.7z"* | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,1)}}
+
+      - name: 上传到 Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: devkitpro-switch
+          name: devkitPro Switch toolchain (Windows)
+          body: |
+            Auto-built from official devkitPro repos via GitHub Actions.
+
+            Download ALL parts (.7z.001, .7z.002, ...) into ONE folder, then:
+              7z x devkitpro.7z.001
+            Result is a devkitPro folder - place it at D:\devkitPro
+          files: ${{ runner.temp }}/devkitpro.7z.*
