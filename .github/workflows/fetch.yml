@@ -122,9 +122,36 @@ jobs:
         run: |
           $bash = "C:\msys64\usr\bin\bash.exe"
           & $bash -lc "pacman -Scc --noconfirm" | Out-Null
-          # 每卷 1800MB，低于 GitHub Release 单文件 2GB 上限
-          7z a -t7z -mx=5 -v1800m "$env:RUNNER_TEMP\devkitpro.7z" "$env:RUNNER_TEMP\devkitPro" | Out-Null
-          Get-ChildItem "$env:RUNNER_TEMP\devkitpro.7z"* | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,1)}}
+
+          $src = "$env:RUNNER_TEMP\devkitPro"
+          $arc = "$env:RUNNER_TEMP\devkitpro.7z"
+          # 打包前先确认源确实在，避免 7z 静默失败后查不到原因
+          if (-not (Test-Path "$src\devkitA64\bin\aarch64-none-elf-gcc.exe")) {
+            throw "source toolchain missing before packing: $src"
+          }
+          $files = Get-ChildItem $src -Recurse -File
+          Write-Host ("source files: {0}, size: {1} GB" -f $files.Count, [math]::Round((($files | Measure-Object Length -Sum).Sum / 1GB), 2))
+
+          # 关键：不要 `| Out-Null`，让 7z 的完整输出/错误暴露在日志里。
+          # mx=1 大幅降低内存和耗时：工具链多为已编译二进制，压缩率提升有限但 -mx=5 很吃资源。
+          # 每卷 1800MB，低于 GitHub Release 单文件 2GB 上限。
+          $oldEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & 7z a -t7z -mx=1 -v1800m "$arc" "$src"
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = $oldEAP
+          Write-Host "7z exit code: $code"
+          if ($code -ne 0) { throw "7z failed with exit code $code - see output above" }
+
+          # 分卷文件名是 devkitpro.7z.001 / .002 ...，用 -Filter 正则匹配，别用字符串拼接通配符
+          $parts = @(Get-ChildItem -Path "$env:RUNNER_TEMP" -Filter "devkitpro.7z.*" -ErrorAction SilentlyContinue)
+          Write-Host "parts found: $($parts.Count)"
+          if ($parts.Count -eq 0) {
+            Write-Host "--- RUNNER_TEMP top level ---"
+            Get-ChildItem "$env:RUNNER_TEMP" | Select-Object Name, Length
+            throw "no 7z parts produced"
+          }
+          $parts | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,1)}}
 
       - name: 上传到 Releases
         uses: softprops/action-gh-release@v2
