@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           # 不依赖 fstab bind：让 pacman 装到 msys2 默认 /opt/devkitpro，
-          # 装完再复制到 C:\devkitPro，避免 bind 语法不对导致包装错地方。
+          # 装完再复制到 RUNNER_TEMP\devkitPro 打包。
 
           # devkitPro 官方源；SigLevel=Never 跳过 keyring，CI 环境省心
           $repo = @(
@@ -86,28 +86,33 @@ jobs:
           Write-Host "--- where gcc landed ---"
           & $bash -lc "find /opt/devkitpro -name aarch64-none-elf-gcc.exe 2>/dev/null"
 
-      - name: 复制工具链到 C:\devkitPro
+      - name: 复制工具链到打包目录
         shell: pwsh
         run: |
-          # pacman 默认装到 C:\msys64\opt\devkitpro，整体搬到 C:\devkitPro 供打包
+          # pacman 默认装到 C:\msys64\opt\devkitpro。
+          # 目标不能用 C:\devkitPro：GitHub windows runner 预装了它，
+          # Copy-Item 会撞 "Container cannot be copied onto existing leaf item"。
+          # 改用 RUNNER_TEMP 下的全新目录，从根上避开预装目录冲突。
           $src = "C:\msys64\opt\devkitpro"
+          $dst = "$env:RUNNER_TEMP\devkitPro"
           if (-not (Test-Path "$src\devkitA64\bin\aarch64-none-elf-gcc.exe")) {
             throw "toolchain not found at $src\devkitA64 - check 'where gcc landed' log"
           }
-          Copy-Item -Path "$src\*" -Destination "C:\devkitPro" -Recurse -Force
-          Write-Host "copied toolchain to C:\devkitPro"
-          Get-ChildItem "C:\devkitPro" | Select-Object -ExpandProperty Name
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          Copy-Item -Path "$src\*" -Destination $dst -Recurse -Force
+          if (-not (Test-Path "$dst\devkitA64\bin\aarch64-none-elf-gcc.exe")) {
+            throw "copy failed: gcc missing in $dst"
+          }
+          Write-Host "copied toolchain to $dst"
+          Get-ChildItem $dst | Select-Object -ExpandProperty Name
 
       - name: 验证工具链就位
         shell: pwsh
         run: |
-          $gcc = "C:\devkitPro\devkitA64\bin\aarch64-none-elf-gcc.exe"
-          $nx  = "C:\devkitPro\libnx\include\switch\types.h"
-          if (-not (Test-Path $gcc)) {
-            Write-Host "gcc not at expected path; searching..."
-            Get-ChildItem "C:\msys64\opt" -Recurse -Filter "aarch64-none-elf-gcc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-            throw "aarch64-none-elf-gcc.exe missing"
-          }
+          $root = "$env:RUNNER_TEMP\devkitPro"
+          $gcc = "$root\devkitA64\bin\aarch64-none-elf-gcc.exe"
+          $nx  = "$root\libnx\include\switch\types.h"
+          if (-not (Test-Path $gcc)) { throw "aarch64-none-elf-gcc.exe missing" }
           if (-not (Test-Path $nx))  { throw "libnx headers missing" }
           & $gcc --version
           Write-Host "Toolchain OK"
@@ -118,7 +123,7 @@ jobs:
           $bash = "C:\msys64\usr\bin\bash.exe"
           & $bash -lc "pacman -Scc --noconfirm" | Out-Null
           # 每卷 1800MB，低于 GitHub Release 单文件 2GB 上限
-          7z a -t7z -mx=5 -v1800m "$env:RUNNER_TEMP\devkitpro.7z" "C:\devkitPro\*" | Out-Null
+          7z a -t7z -mx=5 -v1800m "$env:RUNNER_TEMP\devkitpro.7z" "$env:RUNNER_TEMP\devkitPro" | Out-Null
           Get-ChildItem "$env:RUNNER_TEMP\devkitpro.7z"* | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,1)}}
 
       - name: 上传到 Releases
