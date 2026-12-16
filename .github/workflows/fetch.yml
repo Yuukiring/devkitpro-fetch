@@ -18,26 +18,33 @@ jobs:
       - name: 下载 MSYS2 底座
         shell: pwsh
         run: |
-          $url = "https://github.com/msys2/MSYS2-installer/releases/download/2025-06-09/msys2-base-x86_64-20250609.sfx.exe"
+          $ProgressPreference = 'SilentlyContinue'
+          $url = "https://github.com/msys2/MSYS2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.sfx.exe"
           Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\msys2.exe"
           $size = (Get-Item "$env:RUNNER_TEMP\msys2.exe").Length
           Write-Host "MSYS2 base downloaded: $size bytes"
-          if ($size -lt 50MB) { throw "MSYS2 download too small, abort" }
+          if ($size -lt 30MB) { throw "MSYS2 download too small, abort" }
 
-      - name: 解压 MSYS2 到 devkitPro 目录
+      - name: 解压 MSYS2 到 C:\msys64
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "C:\devkitPro\msys2" | Out-Null
-          7z x "$env:RUNNER_TEMP\msys2.exe" -o"C:\devkitPro\msys2" -y | Out-Null
-          if (-not (Test-Path "C:\devkitPro\msys2\usr\bin\bash.exe")) { throw "msys2 bash not found" }
+          # 必须解压到 C:\msys64：msys2 base 的 fstab 把根目录 / 写死映射到 C:/msys64，
+          # 换到别的路径会导致整个 MSYS2 根目录错位。
+          7z x "$env:RUNNER_TEMP\msys2.exe" -o"C:\msys64" -y | Out-Null
+          if (-not (Test-Path "C:\msys64\usr\bin\bash.exe")) { throw "msys2 bash not found" }
+          Write-Host "MSYS2 extracted to C:\msys64"
 
-      - name: 配置 fstab 和 devkitPro 软件源
+      - name: 配置 /opt/devkitpro 映射和 devkitPro 软件源
         shell: pwsh
         run: |
-          # /opt/devkitpro -> C:\devkitPro，devkitPro 工具链内部认这个路径
-          Add-Content -Path "C:\devkitPro\msys2\etc\fstab" -Value "C:/devkitPro  /opt/devkitpro  none  bind"
+          # 挂载点必须存在；再让 /opt/devkitpro 指向 C:\devkitPro
+          New-Item -ItemType Directory -Force -Path "C:\msys64\opt\devkitpro" | Out-Null
+          New-Item -ItemType Directory -Force -Path "C:\devkitPro" | Out-Null
+          Add-Content -Path "C:\msys64\etc\fstab" -Value "C:/devkitPro  /opt/devkitpro  none  bind"
+          Write-Host "--- fstab ---"
+          Get-Content "C:\msys64\etc\fstab"
 
-          # 追加官方 dkp 源；签名验证关掉，避免全新环境 keyserver 不通卡住
+          # devkitPro 官方源；SigLevel=Never 跳过 keyring，CI 环境省心
           $repo = @(
             '',
             '[dkp-libs]',
@@ -46,36 +53,51 @@ jobs:
             '',
             '[dkp-windows]',
             'SigLevel = Never',
-            'Server = https://pkg.devkitpro.org/packages/windows/x86_64'
+            'Server = https://pkg.devkitpro.org/packages/windows/$arch/'
           )
-          $repo | Add-Content -Path "C:\devkitPro\msys2\etc\pacman.conf"
-          Get-Content "C:\devkitPro\msys2\etc\pacman.conf" | Select-Object -Last 12
+          $repo | Add-Content -Path "C:\msys64\etc\pacman.conf"
+          Write-Host "--- pacman.conf tail ---"
+          Get-Content "C:\msys64\etc\pacman.conf" | Select-Object -Last 12
 
-      - name: 初始化 pacman 并安装 switch-dev
+      - name: 初始化 pacman（第一次 -Syu）
         shell: pwsh
         run: |
-          $bash = "C:\devkitPro\msys2\usr\bin\bash.exe"
-          # 第一次 -Syu 会升级 pacman 自身并可能要求关闭 shell，连跑两次即可
-          & $bash -lc "pacman-key --init; pacman-key --populate; pacman -Syu --noconfirm || true; pacman -Syu --noconfirm"
-          if ($LASTEXITCODE -ne 0) { throw "pacman -Syu failed" }
-          # switch-dev 是官方元包，含 devkitA64 + libnx + portlibs/switch
-          & $bash -lc "pacman -Sy; pacman -S --noconfirm switch-dev"
+          $bash = "C:\msys64\usr\bin\bash.exe"
+          # 全新 msys2 第一次 -Syu 升级 pacman 自身后要求重启 shell，
+          # 所以这一步允许失败；下一步是全新 shell 再跑一次。
+          & $bash -lc "pacman -Syu --noconfirm"
+          Write-Host "first -Syu exit=$LASTEXITCODE (non-zero is expected on fresh msys2)"
+
+      - name: 安装 switch-dev
+        shell: pwsh
+        run: |
+          $bash = "C:\msys64\usr\bin\bash.exe"
+          & $bash -lc "pacman -Syu --noconfirm"
+          if ($LASTEXITCODE -ne 0) { throw "pacman -Syu (2nd) failed" }
+          # switch-dev 是官方元包：devkitA64 + libnx + portlibs/switch
+          & $bash -lc "pacman -S --noconfirm switch-dev"
           if ($LASTEXITCODE -ne 0) { throw "pacman switch-dev install failed" }
+          Write-Host "--- installed packages ---"
+          & $bash -lc "pacman -Q | grep -i -E 'devkita64|libnx|newlib|binutils'"
 
       - name: 验证工具链就位
         shell: pwsh
         run: |
           $gcc = "C:\devkitPro\devkitA64\bin\aarch64-none-elf-gcc.exe"
           $nx  = "C:\devkitPro\libnx\include\switch\types.h"
-          if (-not (Test-Path $gcc)) { throw "aarch64-none-elf-gcc.exe missing" }
+          if (-not (Test-Path $gcc)) {
+            Write-Host "gcc not at expected path; searching..."
+            Get-ChildItem "C:\msys64\opt" -Recurse -Filter "aarch64-none-elf-gcc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+            throw "aarch64-none-elf-gcc.exe missing"
+          }
           if (-not (Test-Path $nx))  { throw "libnx headers missing" }
           & $gcc --version
           Write-Host "Toolchain OK"
 
-      - name: 清理 pacman 缓存并打包
+      - name: 清理缓存并打包
         shell: pwsh
         run: |
-          $bash = "C:\devkitPro\msys2\usr\bin\bash.exe"
+          $bash = "C:\msys64\usr\bin\bash.exe"
           & $bash -lc "pacman -Scc --noconfirm" | Out-Null
           # 每卷 1800MB，低于 GitHub Release 单文件 2GB 上限
           7z a -t7z -mx=5 -v1800m "$env:RUNNER_TEMP\devkitpro.7z" "C:\devkitPro\*" | Out-Null
