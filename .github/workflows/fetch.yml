@@ -15,34 +15,31 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: 下载 MSYS2 底座
+      - name: 下载 MSYS2 底座（tar.xz）
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
-          $url = "https://github.com/msys2/MSYS2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.sfx.exe"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\msys2.exe"
-          $size = (Get-Item "$env:RUNNER_TEMP\msys2.exe").Length
+          # 用 tar.xz 而非 sfx.exe：runner 自带 7z 版本太旧，解不了新 SFX 的压缩方法
+          $url = "https://github.com/msys2/MSYS2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.tar.xz"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\msys2.tar.xz"
+          $size = (Get-Item "$env:RUNNER_TEMP\msys2.tar.xz").Length
           Write-Host "MSYS2 base downloaded: $size bytes"
           if ($size -lt 30MB) { throw "MSYS2 download too small, abort" }
 
       - name: 解压 MSYS2 到 C:\msys64
         shell: pwsh
         run: |
-          # 必须解压到 C:\msys64：msys2 base 的 fstab 把根目录 / 写死映射到 C:/msys64，
-          # 换到别的路径会导致整个 MSYS2 根目录错位。
-          7z x "$env:RUNNER_TEMP\msys2.exe" -o"C:\msys64" -y | Out-Null
+          # 归档内顶层目录就是 msys64/，解到 C:\ 即得 C:\msys64，天然匹配 fstab 的根目录映射
+          tar -xf "$env:RUNNER_TEMP\msys2.tar.xz" -C "C:\"
+          if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
           if (-not (Test-Path "C:\msys64\usr\bin\bash.exe")) { throw "msys2 bash not found" }
           Write-Host "MSYS2 extracted to C:\msys64"
 
-      - name: 配置 /opt/devkitpro 映射和 devkitPro 软件源
+      - name: 配置 devkitPro 软件源
         shell: pwsh
         run: |
-          # 挂载点必须存在；再让 /opt/devkitpro 指向 C:\devkitPro
-          New-Item -ItemType Directory -Force -Path "C:\msys64\opt\devkitpro" | Out-Null
-          New-Item -ItemType Directory -Force -Path "C:\devkitPro" | Out-Null
-          Add-Content -Path "C:\msys64\etc\fstab" -Value "C:/devkitPro  /opt/devkitpro  none  bind"
-          Write-Host "--- fstab ---"
-          Get-Content "C:\msys64\etc\fstab"
+          # 不依赖 fstab bind：让 pacman 装到 msys2 默认 /opt/devkitpro，
+          # 装完再复制到 C:\devkitPro，避免 bind 语法不对导致包装错地方。
 
           # devkitPro 官方源；SigLevel=Never 跳过 keyring，CI 环境省心
           $repo = @(
@@ -79,6 +76,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pacman switch-dev install failed" }
           Write-Host "--- installed packages ---"
           & $bash -lc "pacman -Q | grep -i -E 'devkita64|libnx|newlib|binutils'"
+          Write-Host "--- where gcc landed ---"
+          & $bash -lc "find /opt/devkitpro -name aarch64-none-elf-gcc.exe 2>/dev/null"
+
+      - name: 复制工具链到 C:\devkitPro
+        shell: pwsh
+        run: |
+          # pacman 默认装到 C:\msys64\opt\devkitpro，整体搬到 C:\devkitPro 供打包
+          $src = "C:\msys64\opt\devkitpro"
+          if (-not (Test-Path "$src\devkitA64\bin\aarch64-none-elf-gcc.exe")) {
+            throw "toolchain not found at $src\devkitA64 - check 'where gcc landed' log"
+          }
+          Copy-Item -Path "$src\*" -Destination "C:\devkitPro" -Recurse -Force
+          Write-Host "copied toolchain to C:\devkitPro"
+          Get-ChildItem "C:\devkitPro" | Select-Object -ExpandProperty Name
 
       - name: 验证工具链就位
         shell: pwsh
